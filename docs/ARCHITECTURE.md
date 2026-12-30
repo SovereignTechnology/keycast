@@ -494,6 +494,7 @@ signing_activity (audit log)
 - For OAuth authorizations, only a binding made one of those two ways is trusted (it matches `verified_client_pubkey`); any other binding counts as none
 - Until a client is bound, and afterwards for any other client, every request (`get_public_key` included) is refused
 - `POST /api/user/sessions/disconnect` clears an OAuth binding, so the next `connect` with the secret binds again; team bindings are cleared only by deleting the authorization
+- `logout` from the bound client ends its authorization: an OAuth one is revoked, a team or group one expires. The old secret stops working, so coming back needs a new link
 - Subsequent requests encrypted with NIP-44
 
 ### Permissions

@@ -338,6 +338,38 @@ async fn cached_handlers_refuse_removed_admin_and_obsolete_devices() {
 }
 
 #[tokio::test]
+async fn logout_ends_one_device_and_leaves_the_others() {
+    let group = GroupFixture::new().await;
+    let leaving = group.device(None).await;
+    let staying = group.device(None).await;
+
+    let body = request(&leaving, "logout", json!([])).await;
+    assert_eq!(body["result"], "ack", "logout must succeed, got: {body}");
+
+    for method in ["get_public_key", "ping", "logout"] {
+        assert!(request(&leaving, method, json!([])).await["error"].is_string());
+    }
+    assert!(leaving
+        .handler
+        .process_connect(
+            &leaving.client.public_key().to_hex(),
+            "synthetic-group-secret"
+        )
+        .await
+        .is_err());
+    assert!(leaving
+        .handler
+        .sign_event_direct(group.unsigned())
+        .await
+        .is_err());
+    staying
+        .handler
+        .sign_event_direct(group.unsigned())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn missing_revoked_or_stale_grants_never_fall_back_to_team_signing() {
     let group = GroupFixture::new().await;
     for alteration in [
