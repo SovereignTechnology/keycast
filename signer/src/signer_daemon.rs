@@ -1085,7 +1085,8 @@ impl Nip46Handler {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database update fails.
+    /// Returns `PermissionDenied` if the client lost its binding or the
+    /// authorization ended since [`Self::validate_client`] accepted the request.
     async fn end_session(&self, client_pubkey: &str) -> SignerResult<()> {
         let query = if self.is_oauth {
             "UPDATE oauth_authorizations
@@ -1105,7 +1106,13 @@ impl Nip46Handler {
             .execute(&self.pool)
             .await?
             .rows_affected();
-        if self.is_oauth && ended > 0 {
+        if ended == 0 {
+            // Don't confirm a logout that ended nothing. The client was
+            // disconnected in the meantime, so this refuses it with the reason.
+            self.validate_client(client_pubkey).await?;
+            return Err(SignerError::internal("Logout did not end the session"));
+        }
+        if self.is_oauth {
             METRICS.inc_oauth_revoked();
         }
 

@@ -800,6 +800,70 @@ async fn test_logout_revokes_an_oauth_authorization() {
     assert!(revoked, "the owner must see the app as disconnected");
 }
 
+/// The owner disconnects the client while its `logout` is running. Nothing is left to
+/// end, and the authorization stays open for its secret, so an `ack` would be wrong.
+#[tokio::test]
+async fn test_logout_is_not_confirmed_when_the_owner_disconnects_first() {
+    let pool = setup_test_db().await;
+    let key_manager = FileKeyManager::new().expect("Failed to create key manager");
+    let (oauth_auth, user_keys, secret) =
+        create_oauth_authorization_for_client_test(&pool, 1, &key_manager).await;
+    let handler = Nip46Handler::new_for_test(
+        user_keys.clone(),
+        user_keys.clone(),
+        oauth_auth.secret_hash.clone(),
+        oauth_auth.id,
+        1,
+        true,
+        pool.clone(),
+    );
+    let client = Keys::generate();
+    let body = relay_connect(&handler, &client, json!(secret)).await;
+    assert_eq!(body["result"], "ack", "connect must bind, got: {body}");
+
+    // Holds the row, so the logout passes its client check and then waits here.
+    let mut disconnect = pool.begin().await.unwrap();
+    let disconnect_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *disconnect)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE oauth_authorizations
+         SET connected_client_pubkey = NULL, verified_client_pubkey = NULL
+         WHERE id = $1",
+    )
+    .bind(oauth_auth.id)
+    .execute(&mut *disconnect)
+    .await
+    .unwrap();
+
+    let commit_once_logout_waits = async {
+        let waiting = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(disconnect_pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("logout must reach its update");
+        disconnect.commit().await.unwrap();
+    };
+    let (body, ()) = tokio::join!(
+        relay_request(&handler, &client, "logout", json!([])),
+        commit_once_logout_waits
+    );
+
+    assert_refused(&body, "logout after a disconnect", "must connect first");
+}
+
 #[tokio::test]
 async fn test_logout_expires_a_team_authorization() {
     let pool = setup_test_db().await;
