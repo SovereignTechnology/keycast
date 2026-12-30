@@ -490,6 +490,17 @@ impl Nip46Handler {
                     "result": plaintext.expose_secret()
                 })
             }
+            "ping" => serde_json::json!({"id": request_id, "result": "pong"}),
+            "switch_relays" => {
+                // NIP-46 results are strings, so the relay list is JSON inside one.
+                let relays = serde_json::to_string(&UnifiedSigner::get_bunker_relays())?;
+                serde_json::json!({"id": request_id, "result": relays})
+            }
+            "logout" => {
+                self.end_session(client_pubkey).await?;
+                // Skips the group check below, which would refuse the session just ended.
+                return Ok(serde_json::json!({"id": request_id, "result": "ack"}));
+            }
             _ => {
                 tracing::warn!("Unsupported NIP-46 method: {}", method);
                 serde_json::json!({"id": request_id, "error": format!("Unsupported method: {}", method)})
@@ -1059,6 +1070,52 @@ impl Nip46Handler {
             refusal
         );
         Err(SignerError::permission_denied(refusal))
+    }
+
+    /// End the session of the bound client, on its own NIP-46 `logout`.
+    ///
+    /// The authorization ends with it instead of becoming unbound: an unbound
+    /// one would accept its old secret again, from any client that holds it.
+    /// An OAuth authorization is revoked, the same as when its owner disconnects
+    /// the app. A team or group authorization has no revoked state and may be
+    /// deleted only by an admin, so it expires.
+    ///
+    /// Later requests are refused by [`Self::binding_state`], which reads the
+    /// database, so a handler that is still cached needs no invalidation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database update fails.
+    async fn end_session(&self, client_pubkey: &str) -> SignerResult<()> {
+        let query = if self.is_oauth {
+            "UPDATE oauth_authorizations
+             SET revoked_at = NOW(), updated_at = NOW()
+             WHERE id = $1 AND tenant_id = $2 AND connected_client_pubkey = $3
+               AND revoked_at IS NULL"
+        } else {
+            "UPDATE authorizations
+             SET expires_at = NOW(), updated_at = NOW()
+             WHERE id = $1 AND tenant_id = $2 AND connected_client_pubkey = $3
+               AND (expires_at IS NULL OR expires_at > NOW())"
+        };
+        let ended = sqlx::query(query)
+            .bind(self.authorization_id)
+            .bind(self.tenant_id)
+            .bind(client_pubkey)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if self.is_oauth && ended > 0 {
+            METRICS.inc_oauth_revoked();
+        }
+
+        tracing::info!(
+            "Client {} logged out of auth {} (oauth={})",
+            client_pubkey,
+            self.authorization_id,
+            self.is_oauth
+        );
+        Ok(())
     }
 
     /// Read this authorization's client binding.

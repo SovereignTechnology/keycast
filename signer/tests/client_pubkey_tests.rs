@@ -18,8 +18,14 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
+/// The relays `switch_relays` must return.
+const BUNKER_RELAYS: [&str; 2] = ["wss://one.example", "wss://two.example"];
+
 /// Helper to create test database with schema
 async fn setup_test_db() -> PgPool {
+    static RELAYS: std::sync::Once = std::sync::Once::new();
+    RELAYS.call_once(|| std::env::set_var("BUNKER_RELAYS", BUNKER_RELAYS.join(",")));
+
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:password@localhost/keycast".to_string());
 
@@ -426,7 +432,8 @@ async fn verified_client(pool: &PgPool, id: i32) -> Option<String> {
 
 /// One valid request for every NIP-46 request a client can send without the
 /// secret, signed and encrypted with `key`, as (label, method, params). Each
-/// succeeds once the client is bound.
+/// succeeds once the client is bound. `logout` is tested on its own, because
+/// it ends the session the others need.
 fn requests_for_every_method(
     handler: &Nip46Handler,
     key: &Keys,
@@ -472,6 +479,8 @@ fn requests_for_every_method(
             "nip04_decrypt",
             json!([peer_hex, nip04_ciphertext]),
         ),
+        ("ping", "ping", json!([])),
+        ("switch_relays", "switch_relays", json!([])),
         ("connect without a secret", "connect", json!([bunker_hex])),
         (
             "connect with an empty secret",
@@ -552,8 +561,17 @@ async fn assert_only_bound_client_is_served(
                 body.get("error").is_none() && body.get("result").is_some(),
                 "{label} from the bound client must succeed, got: {body}"
             );
-            if method == "get_public_key" {
-                assert_eq!(body["result"], key.public_key().to_hex());
+            match method {
+                "get_public_key" => assert_eq!(body["result"], key.public_key().to_hex()),
+                "ping" => assert_eq!(body["result"], "pong"),
+                "switch_relays" => {
+                    let relays = body["result"].as_str().expect("NIP-46 results are strings");
+                    assert_eq!(
+                        serde_json::from_str::<Vec<String>>(relays).unwrap(),
+                        BUNKER_RELAYS
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -726,6 +744,87 @@ async fn assert_inactive_authorization_refuses_bound_client(
         "connect with the secret",
         "Authorization is no longer active",
     );
+}
+
+/// `logout` ends the session of the bound client, and only that client can ask.
+async fn assert_logout_ends_the_session(handler: &Nip46Handler, key: &Keys, secret: &str) {
+    let client = Keys::generate();
+    let other_client = Keys::generate();
+    let body = relay_request(handler, &client, "logout", json!([])).await;
+    assert_refused(&body, "logout before connect", "must connect first");
+
+    let body = relay_connect(handler, &client, json!(secret)).await;
+    assert_eq!(body["result"], "ack", "connect must bind, got: {body}");
+    let body = relay_request(handler, &other_client, "logout", json!([])).await;
+    assert_refused(&body, "logout from another client", "must connect first");
+    assert_only_bound_client_is_served(handler, key, Some(&client), &[]).await;
+
+    let body = relay_request(handler, &client, "logout", json!([])).await;
+    assert_eq!(body["result"], "ack", "logout must succeed, got: {body}");
+    // The old secret must not open the session again, for anyone.
+    for client in [&client, &other_client] {
+        assert_inactive_authorization_refuses_bound_client(handler, key, client, secret).await;
+    }
+    let body = relay_request(handler, &client, "logout", json!([])).await;
+    assert_refused(
+        &body,
+        "a second logout",
+        "Authorization is no longer active",
+    );
+}
+
+#[tokio::test]
+async fn test_logout_revokes_an_oauth_authorization() {
+    let pool = setup_test_db().await;
+    let key_manager = FileKeyManager::new().expect("Failed to create key manager");
+    let (oauth_auth, user_keys, secret) =
+        create_oauth_authorization_for_client_test(&pool, 1, &key_manager).await;
+    let handler = Nip46Handler::new_for_test(
+        user_keys.clone(),
+        user_keys.clone(),
+        oauth_auth.secret_hash.clone(),
+        oauth_auth.id,
+        1,
+        true,
+        pool.clone(),
+    );
+
+    assert_logout_ends_the_session(&handler, &user_keys, &secret).await;
+
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM oauth_authorizations WHERE id = $1")
+            .bind(oauth_auth.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(revoked, "the owner must see the app as disconnected");
+}
+
+#[tokio::test]
+async fn test_logout_expires_a_team_authorization() {
+    let pool = setup_test_db().await;
+    let key_manager = FileKeyManager::new().expect("Failed to create key manager");
+    let (auth_id, bunker_keys, team_keys, secret, secret_hash) =
+        create_team_authorization_for_client_test(&pool, 1, &key_manager).await;
+    let handler = Nip46Handler::new_for_test(
+        bunker_keys,
+        team_keys.clone(),
+        secret_hash,
+        auth_id,
+        1,
+        false,
+        pool.clone(),
+    );
+
+    assert_logout_ends_the_session(&handler, &team_keys, &secret).await;
+
+    let expired: bool =
+        sqlx::query_scalar("SELECT expires_at <= NOW() FROM authorizations WHERE id = $1")
+            .bind(auth_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the row must stay for the team's admins");
+    assert!(expired);
 }
 
 // ============================================================================
