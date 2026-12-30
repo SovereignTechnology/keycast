@@ -85,7 +85,7 @@ services:
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:-}
       SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
-      FROM_EMAIL: ${FROM_EMAIL:-noreply@divine.video}
+      FROM_EMAIL: ${FROM_EMAIL:-}
       FROM_NAME: ${FROM_NAME:-Divine}
       BASE_URL: ${BASE_URL:-http://localhost:5173}
       # DISABLE_EMAILS: ${DISABLE_EMAILS:-}

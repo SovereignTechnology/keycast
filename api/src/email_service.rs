@@ -604,10 +604,26 @@ pub struct ProviderEmailSender {
     client: reqwest::Client,
 }
 
+/// A sender as `Name <address>`, with the name quoted if it has characters that mean
+/// something in an address (RFC 5322).
+fn mailbox(name: &str, address: &str) -> String {
+    if name.is_empty() {
+        return address.to_string();
+    }
+    let plain = |c: char| c.is_alphanumeric() || " !#$%&'*+-/=?^_`{|}~".contains(c);
+    if name.chars().all(plain) {
+        return format!("{name} <{address}>");
+    }
+    let quoted = name.replace('\\', r"\\").replace('"', r#"\""#);
+    format!("\"{quoted}\" <{address}>")
+}
+
 impl ProviderEmailSender {
     fn new(provider: EmailProvider, api_key: String) -> Result<Self, String> {
-        let from_email =
-            env::var("FROM_EMAIL").unwrap_or_else(|_| "noreply@divine.video".to_string());
+        let from_email = env::var("FROM_EMAIL")
+            .ok()
+            .filter(|address| !address.is_empty())
+            .unwrap_or_else(|| "noreply@divine.video".to_string());
         let from_name = env::var("FROM_NAME").unwrap_or_else(|_| BRAND_NAME.to_string());
         let base_url = env::var("BASE_URL")
             .or_else(|_| env::var("APP_URL"))
@@ -656,7 +672,7 @@ impl ProviderEmailSender {
                 // Resend refuses requests without one.
                 .header(reqwest::header::USER_AGENT, "keycast")
                 .json(&ResendEmail {
-                    from: format!("{} <{}>", self.from_name, self.from_email),
+                    from: mailbox(&self.from_name, &self.from_email),
                     to: [to_email],
                     subject,
                     html: html_content,
@@ -1318,14 +1334,14 @@ mod tests {
     }
 
     // Serial test lock to prevent env var races between tests
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Helper to run a closure with specific env vars set, restoring originals afterward
     fn with_env_vars<F, R>(vars: &[(&str, Option<&str>)], f: F) -> R
     where
         F: FnOnce() -> R,
     {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.blocking_lock();
         let mut originals = Vec::new();
         for (key, val) in vars {
             originals.push((*key, env::var(key).ok()));
@@ -1381,6 +1397,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_provider_gets_the_message_in_its_own_format() {
+        let _guard = ENV_LOCK.lock().await;
         for provider in [EmailProvider::SendGrid, EmailProvider::Resend] {
             let (sender, received) = sender_to_local_server(provider, 200).await;
             sender
@@ -1426,6 +1443,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_answers_map_to_the_same_errors() {
+        let _guard = ENV_LOCK.lock().await;
         for provider in [EmailProvider::SendGrid, EmailProvider::Resend] {
             for (status, expected) in [
                 (403, EmailProviderOutcome::Rejected),
@@ -1441,6 +1459,30 @@ mod tests {
                 assert_eq!(error.outcome(), expected, "{provider:?} answering {status}");
             }
         }
+    }
+
+    #[test]
+    fn sender_name_is_quoted_when_it_has_to_be() {
+        for (name, expected) in [
+            ("Example", "Example <a@login.example>"),
+            ("Ejemplo Música", "Ejemplo Música <a@login.example>"),
+            ("Acme, Inc.", r#""Acme, Inc." <a@login.example>"#),
+            (
+                r#"The "Best" \ One"#,
+                r#""The \"Best\" \\ One" <a@login.example>"#,
+            ),
+            ("", "a@login.example"),
+        ] {
+            assert_eq!(mailbox(name, "a@login.example"), expected);
+        }
+    }
+
+    #[test]
+    fn an_empty_sender_address_means_the_default() {
+        let sender = with_env_vars(&[("FROM_EMAIL", Some(""))], || {
+            ProviderEmailSender::new(EmailProvider::SendGrid, "test-key".to_string())
+        });
+        assert_eq!(sender.unwrap().from_email, "noreply@divine.video");
     }
 
     #[test]
