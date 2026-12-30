@@ -261,11 +261,13 @@ Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --b
 
 If neither is set, requests from unknown domains are rejected.
 
-### Email (SendGrid)
+### Email
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SENDGRID_API_KEY` | *(none)* | If set, sends via SendGrid; required in production unless `DISABLE_EMAILS=true` |
+| `EMAIL_PROVIDER` | *(none)* | `sendgrid` or `resend`. Startup fails if the chosen provider's settings are missing. When unset, SendGrid is used if its key is set |
+| `SENDGRID_API_KEY` | *(none)* | SendGrid API key; required in production unless `EMAIL_PROVIDER=resend` or `DISABLE_EMAILS=true` |
+| `RESEND_API_KEY` | *(none)* | Resend API key, for `EMAIL_PROVIDER=resend`. `FROM_EMAIL` must then be on a domain verified with Resend. Keep click tracking off for that domain in Resend: the links carry sign-in tokens, and it can't be turned off per message |
 | `DISABLE_EMAILS` | *(none)* | Set to `true` to explicitly disable email delivery |
 | `FROM_EMAIL` | — | Sender email address |
 | `FROM_NAME` | `Divine` | Sender display name |

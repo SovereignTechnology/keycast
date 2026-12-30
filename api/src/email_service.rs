@@ -1,5 +1,5 @@
 // ABOUTME: Email service abstraction for sending verification and password reset emails
-// ABOUTME: Supports SendGrid for production and captured email in development/testing
+// ABOUTME: Supports SendGrid and Resend for production and captured email in development/testing
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -560,8 +560,43 @@ struct Content {
     value: String,
 }
 
-/// Production email sender using SendGrid API
-pub struct SendGridEmailSender {
+// Resend API type
+#[derive(Debug, Serialize)]
+struct ResendEmail<'a> {
+    from: String,
+    to: [&'a str; 1],
+    subject: &'a str,
+    html: &'a str,
+    text: &'a str,
+}
+
+/// The mail provider `EMAIL_PROVIDER` names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EmailProvider {
+    SendGrid,
+    Resend,
+}
+
+impl EmailProvider {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::SendGrid => "SendGrid",
+            Self::Resend => "Resend",
+        }
+    }
+
+    const fn endpoint(self) -> &'static str {
+        match self {
+            Self::SendGrid => "https://api.sendgrid.com/v3/mail/send",
+            Self::Resend => "https://api.resend.com/emails",
+        }
+    }
+}
+
+/// Production email sender using a provider's HTTP API
+pub struct ProviderEmailSender {
+    provider: EmailProvider,
+    endpoint: String,
     api_key: String,
     from_email: String,
     from_name: String,
@@ -569,16 +604,32 @@ pub struct SendGridEmailSender {
     client: reqwest::Client,
 }
 
-impl SendGridEmailSender {
-    pub fn new(api_key: String) -> Result<Self, String> {
-        let from_email =
-            env::var("FROM_EMAIL").unwrap_or_else(|_| "noreply@divine.video".to_string());
+/// A sender as `Name <address>`, with the name quoted if it has characters that mean
+/// something in an address (RFC 5322).
+fn mailbox(name: &str, address: &str) -> String {
+    if name.is_empty() {
+        return address.to_string();
+    }
+    let plain = |c: char| c.is_alphanumeric() || " !#$%&'*+-/=?^_`{|}~".contains(c);
+    if name.chars().all(plain) {
+        return format!("{name} <{address}>");
+    }
+    let quoted = name.replace('\\', r"\\").replace('"', r#"\""#);
+    format!("\"{quoted}\" <{address}>")
+}
+
+impl ProviderEmailSender {
+    fn new(provider: EmailProvider, api_key: String) -> Result<Self, String> {
+        let from_email = env::var("FROM_EMAIL")
+            .ok()
+            .filter(|address| !address.is_empty())
+            .unwrap_or_else(|| "noreply@divine.video".to_string());
         let from_name = env::var("FROM_NAME").unwrap_or_else(|_| BRAND_NAME.to_string());
         let base_url = env::var("BASE_URL")
             .or_else(|_| env::var("APP_URL"))
             .unwrap_or_else(|_| "http://localhost:5173".to_string());
 
-        tracing::info!("Email service initialized with SendGrid");
+        tracing::info!("Email service initialized with {}", provider.name());
 
         let connect_timeout = duration_from_env("EMAIL_PROVIDER_CONNECT_TIMEOUT_MS", 3_000);
         let request_timeout = duration_from_env("EMAIL_PROVIDER_REQUEST_TIMEOUT_MS", 10_000);
@@ -589,6 +640,8 @@ impl SendGridEmailSender {
             .map_err(|error| format!("failed to build email HTTP client: {error}"))?;
 
         Ok(Self {
+            provider,
+            endpoint: provider.endpoint().to_string(),
             api_key,
             from_email,
             from_name,
@@ -610,7 +663,55 @@ impl SendGridEmailSender {
             return Ok(());
         }
 
-        let email = SendGridEmail {
+        let request = self.client.post(&self.endpoint).bearer_auth(&self.api_key);
+        let request = match self.provider {
+            EmailProvider::SendGrid => {
+                request.json(&self.sendgrid_email(to_email, subject, html_content, text_content))
+            }
+            EmailProvider::Resend => request
+                // Resend refuses requests without one.
+                .header(reqwest::header::USER_AGENT, "keycast")
+                .json(&ResendEmail {
+                    from: mailbox(&self.from_name, &self.from_email),
+                    to: [to_email],
+                    subject,
+                    html: html_content,
+                    text: text_content,
+                }),
+        };
+
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                EmailSendError::TimedOut
+            } else {
+                EmailSendError::Unavailable
+            }
+        })?;
+
+        if response.status().is_success() {
+            tracing::info!("Email provider accepted request");
+            Ok(())
+        } else {
+            let status = response.status();
+            tracing::warn!(status = status.as_u16(), "Email provider rejected request");
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                Err(EmailSendError::RateLimited)
+            } else if status.is_client_error() {
+                Err(EmailSendError::Rejected)
+            } else {
+                Err(EmailSendError::Unavailable)
+            }
+        }
+    }
+
+    fn sendgrid_email(
+        &self,
+        to_email: &str,
+        subject: &str,
+        html_content: &str,
+        text_content: &str,
+    ) -> SendGridEmail {
+        SendGridEmail {
             personalizations: vec![Personalization {
                 to: vec![EmailAddress {
                     email: to_email.to_string(),
@@ -638,37 +739,6 @@ impl SendGridEmailSender {
                 click_tracking: ClickTracking { enable: false },
                 open_tracking: OpenTracking { enable: false },
             },
-        };
-
-        let response = self
-            .client
-            .post("https://api.sendgrid.com/v3/mail/send")
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&email)
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    EmailSendError::TimedOut
-                } else {
-                    EmailSendError::Unavailable
-                }
-            })?;
-
-        if response.status().is_success() {
-            tracing::info!("Email provider accepted request");
-            Ok(())
-        } else {
-            let status = response.status();
-            tracing::warn!(status = status.as_u16(), "Email provider rejected request");
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                Err(EmailSendError::RateLimited)
-            } else if status.is_client_error() {
-                Err(EmailSendError::Rejected)
-            } else {
-                Err(EmailSendError::Unavailable)
-            }
         }
     }
 }
@@ -684,7 +754,7 @@ fn duration_from_env(name: &str, default_ms: u64) -> Duration {
 }
 
 #[async_trait]
-impl EmailSender for SendGridEmailSender {
+impl EmailSender for ProviderEmailSender {
     async fn send_social_mailbox_code(
         &self,
         email: &str,
@@ -1011,59 +1081,66 @@ fn social_mailbox_code_text(code: &str) -> String {
     )
 }
 
-/// Create the appropriate email sender based on environment
-/// - If SENDGRID_API_KEY is set and non-empty: use SendGrid (production)
-/// - If running in production without SENDGRID_API_KEY and without DISABLE_EMAILS: fail with error
-/// - Otherwise (development): use DevEmailSender as fallback
+/// Create the email sender the environment asks for (see [`configured_provider`]).
 pub fn create_email_sender() -> Result<Arc<dyn EmailSender>, String> {
-    if let Ok(api_key) = env::var("SENDGRID_API_KEY") {
-        if !api_key.is_empty() {
-            return Ok(Arc::new(SendGridEmailSender::new(api_key)?));
+    match configured_provider()? {
+        Some((provider, api_key)) => Ok(Arc::new(ProviderEmailSender::new(provider, api_key)?)),
+        None => {
+            tracing::warn!("No email provider configured - using development email sender");
+            Ok(Arc::new(DevEmailSender::new()))
         }
     }
-
-    let env_mode = env::var("RUST_ENV")
-        .or_else(|_| env::var("NODE_ENV"))
-        .unwrap_or_else(|_| "development".to_string());
-    if env_mode == "production"
-        && env::var("DISABLE_EMAILS")
-            .ok()
-            .filter(|v| v == "true")
-            .is_none()
-    {
-        return Err(
-            "SENDGRID_API_KEY required in production (set DISABLE_EMAILS=true to override)"
-                .to_string(),
-        );
-    }
-
-    tracing::warn!("SENDGRID_API_KEY not set - using development email sender");
-    Ok(Arc::new(DevEmailSender::new()))
 }
 
 /// Validate production email configuration without constructing a provider client.
 pub fn validate_email_configuration() -> Result<(), String> {
-    if env::var("SENDGRID_API_KEY")
-        .ok()
-        .is_some_and(|value| !value.is_empty())
-    {
-        return Ok(());
+    configured_provider().map(|_| ())
+}
+
+/// The provider to send with and its API key, or `None` for the development sender.
+///
+/// - `EMAIL_PROVIDER` set: that provider, or an error if its settings are missing
+/// - Otherwise SendGrid, if `SENDGRID_API_KEY` is set
+/// - Otherwise `None`, which production accepts only with `DISABLE_EMAILS=true`
+fn configured_provider() -> Result<Option<(EmailProvider, String)>, String> {
+    let setting = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
+    let required = |name: &str, provider: &str| {
+        setting(name).ok_or_else(|| format!("{name} required with EMAIL_PROVIDER={provider}"))
+    };
+
+    match setting("EMAIL_PROVIDER").as_deref() {
+        Some("sendgrid") => {
+            let api_key = required("SENDGRID_API_KEY", "sendgrid")?;
+            return Ok(Some((EmailProvider::SendGrid, api_key)));
+        }
+        Some("resend") => {
+            let api_key = required("RESEND_API_KEY", "resend")?;
+            // Resend sends only from a domain the account has verified, so the
+            // built-in default address could never work.
+            required("FROM_EMAIL", "resend")?;
+            return Ok(Some((EmailProvider::Resend, api_key)));
+        }
+        Some(other) => {
+            return Err(format!(
+                "Unknown EMAIL_PROVIDER {other:?} (use \"sendgrid\" or \"resend\")"
+            ));
+        }
+        None => {}
     }
+    if let Some(api_key) = setting("SENDGRID_API_KEY") {
+        return Ok(Some((EmailProvider::SendGrid, api_key)));
+    }
+
     let env_mode = env::var("RUST_ENV")
         .or_else(|_| env::var("NODE_ENV"))
         .unwrap_or_else(|_| "development".to_string());
-    if env_mode == "production"
-        && env::var("DISABLE_EMAILS")
-            .ok()
-            .filter(|value| value == "true")
-            .is_none()
-    {
+    if env_mode == "production" && setting("DISABLE_EMAILS").as_deref() != Some("true") {
         return Err(
-            "SENDGRID_API_KEY required in production (set DISABLE_EMAILS=true to override)"
+            "SENDGRID_API_KEY required in production (set EMAIL_PROVIDER to use another provider, or DISABLE_EMAILS=true to send no email)"
                 .to_string(),
         );
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Legacy EmailService for backward compatibility during migration
@@ -1257,14 +1334,14 @@ mod tests {
     }
 
     // Serial test lock to prevent env var races between tests
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Helper to run a closure with specific env vars set, restoring originals afterward
     fn with_env_vars<F, R>(vars: &[(&str, Option<&str>)], f: F) -> R
     where
         F: FnOnce() -> R,
     {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.blocking_lock();
         let mut originals = Vec::new();
         for (key, val) in vars {
             originals.push((*key, env::var(key).ok()));
@@ -1281,6 +1358,213 @@ mod tests {
             }
         }
         result
+    }
+
+    /// What a stand-in provider received: the headers and the JSON body.
+    type Received = Arc<Mutex<Vec<(axum::http::HeaderMap, serde_json::Value)>>>;
+
+    /// A sender for `provider` whose requests go to a local server that answers `status`.
+    async fn sender_to_local_server(
+        provider: EmailProvider,
+        status: u16,
+    ) -> (ProviderEmailSender, Received) {
+        let received = Received::default();
+        let log = received.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    log.lock().unwrap().push((headers, body));
+                    axum::http::StatusCode::from_u16(status).unwrap()
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sender = ProviderEmailSender {
+            provider,
+            endpoint,
+            api_key: "test-key".to_string(),
+            from_email: "noreply@login.example".to_string(),
+            from_name: "Example".to_string(),
+            base_url: "https://login.example".to_string(),
+            client: reqwest::Client::new(),
+        };
+        (sender, received)
+    }
+
+    #[tokio::test]
+    async fn each_provider_gets_the_message_in_its_own_format() {
+        let _guard = ENV_LOCK.lock().await;
+        for provider in [EmailProvider::SendGrid, EmailProvider::Resend] {
+            let (sender, received) = sender_to_local_server(provider, 200).await;
+            sender
+                .send_verification_email("user@example.com", "tok123", Some("482913"))
+                .await
+                .unwrap();
+
+            let received = received.lock().unwrap();
+            let [(headers, body)] = received.as_slice() else {
+                panic!("{provider:?} must get one request, got {}", received.len());
+            };
+            assert_eq!(headers["authorization"], "Bearer test-key");
+            let (html, text) = match provider {
+                EmailProvider::SendGrid => {
+                    assert_eq!(body["from"]["email"], "noreply@login.example");
+                    assert_eq!(body["from"]["name"], "Example");
+                    assert_eq!(
+                        body["personalizations"][0]["to"][0]["email"],
+                        "user@example.com"
+                    );
+                    assert_eq!(body["tracking_settings"]["click_tracking"]["enable"], false);
+                    assert_eq!(body["content"][0]["type"], "text/plain");
+                    (&body["content"][1]["value"], &body["content"][0]["value"])
+                }
+                EmailProvider::Resend => {
+                    assert!(headers.contains_key("user-agent"));
+                    assert_eq!(body["from"], "Example <noreply@login.example>");
+                    assert_eq!(body["to"], serde_json::json!(["user@example.com"]));
+                    (&body["html"], &body["text"])
+                }
+            };
+            assert_eq!(
+                body["subject"],
+                format!("Verify your {BRAND_NAME} email address")
+            );
+            for content in [html, text] {
+                let content = content.as_str().unwrap();
+                assert!(content.contains("https://login.example/verify-email?token=tok123"));
+                assert!(content.contains("482913"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_answers_map_to_the_same_errors() {
+        let _guard = ENV_LOCK.lock().await;
+        for provider in [EmailProvider::SendGrid, EmailProvider::Resend] {
+            for (status, expected) in [
+                (403, EmailProviderOutcome::Rejected),
+                (422, EmailProviderOutcome::Rejected),
+                (429, EmailProviderOutcome::RateLimited),
+                (500, EmailProviderOutcome::Unavailable),
+            ] {
+                let (sender, _) = sender_to_local_server(provider, status).await;
+                let error = sender
+                    .send_password_reset_email("user@example.com", "tok123")
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.outcome(), expected, "{provider:?} answering {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn sender_name_is_quoted_when_it_has_to_be() {
+        for (name, expected) in [
+            ("Example", "Example <a@login.example>"),
+            ("Ejemplo Música", "Ejemplo Música <a@login.example>"),
+            ("Acme, Inc.", r#""Acme, Inc." <a@login.example>"#),
+            (
+                r#"The "Best" \ One"#,
+                r#""The \"Best\" \\ One" <a@login.example>"#,
+            ),
+            ("", "a@login.example"),
+        ] {
+            assert_eq!(mailbox(name, "a@login.example"), expected);
+        }
+    }
+
+    #[test]
+    fn an_empty_sender_address_means_the_default() {
+        let sender = with_env_vars(&[("FROM_EMAIL", Some(""))], || {
+            ProviderEmailSender::new(EmailProvider::SendGrid, "test-key".to_string())
+        });
+        assert_eq!(sender.unwrap().from_email, "noreply@divine.video");
+    }
+
+    #[test]
+    fn email_provider_setting_picks_the_provider() {
+        // (EMAIL_PROVIDER, SENDGRID_API_KEY, RESEND_API_KEY, FROM_EMAIL) -> provider, or error text
+        type Case = (
+            [Option<&'static str>; 4],
+            Result<Option<EmailProvider>, &'static str>,
+        );
+        let from = Some("noreply@login.example");
+        let cases: [Case; 10] = [
+            ([None, None, None, None], Ok(None)),
+            (
+                [None, Some("sg"), None, None],
+                Ok(Some(EmailProvider::SendGrid)),
+            ),
+            // Only EMAIL_PROVIDER turns Resend on, so a stray key changes nothing.
+            (
+                [None, Some("sg"), Some("re"), from],
+                Ok(Some(EmailProvider::SendGrid)),
+            ),
+            (
+                [Some(""), Some("sg"), None, None],
+                Ok(Some(EmailProvider::SendGrid)),
+            ),
+            (
+                [Some("sendgrid"), Some("sg"), None, None],
+                Ok(Some(EmailProvider::SendGrid)),
+            ),
+            (
+                [Some("sendgrid"), None, Some("re"), from],
+                Err("SENDGRID_API_KEY required"),
+            ),
+            (
+                [Some("resend"), Some("sg"), Some("re"), from],
+                Ok(Some(EmailProvider::Resend)),
+            ),
+            (
+                [Some("resend"), Some("sg"), None, from],
+                Err("RESEND_API_KEY required"),
+            ),
+            (
+                [Some("resend"), None, Some("re"), None],
+                Err("FROM_EMAIL required"),
+            ),
+            (
+                [Some("Resend "), None, Some("re"), from],
+                Err("Unknown EMAIL_PROVIDER"),
+            ),
+        ];
+        for ([provider, sendgrid, resend, from_email], expected) in cases {
+            let case = format!("{provider:?} {sendgrid:?} {resend:?} {from_email:?}");
+            let (configured, valid, created) = with_env_vars(
+                &[
+                    ("EMAIL_PROVIDER", provider),
+                    ("SENDGRID_API_KEY", sendgrid),
+                    ("RESEND_API_KEY", resend),
+                    ("FROM_EMAIL", from_email),
+                    ("RUST_ENV", None),
+                    ("NODE_ENV", None),
+                    ("DISABLE_EMAILS", None),
+                ],
+                || {
+                    (
+                        configured_provider(),
+                        validate_email_configuration(),
+                        create_email_sender(),
+                    )
+                },
+            );
+            assert_eq!(valid.is_ok(), expected.is_ok(), "{case}");
+            assert_eq!(created.is_ok(), expected.is_ok(), "{case}");
+            match (configured, expected) {
+                (Ok(configured), Ok(expected)) => {
+                    assert_eq!(configured.map(|(provider, _)| provider), expected, "{case}");
+                }
+                (Err(error), Err(expected)) => {
+                    assert!(error.contains(expected), "{case}: {error}");
+                }
+                (configured, _) => panic!("{case}: got {:?}", configured.map(|_| "a provider")),
+            }
+        }
     }
 
     #[test]
