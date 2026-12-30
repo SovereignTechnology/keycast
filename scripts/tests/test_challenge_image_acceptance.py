@@ -423,7 +423,10 @@ fn warn_atproto_control_plane_config() {}
         harness += item(main_source, 'fn resolve_kms_provider()') + '\n'
         harness += item(main_source, 'fn validate_environment()') + '\n'
         harness += 'mod keycast_api { pub mod email_service { use std::env;\n'
-        harness += item(email_source, 'pub fn validate_email_configuration()') + '\n}}\n'
+        for declaration in ('enum EmailProvider {', 'fn configured_provider()',
+                            'pub fn validate_email_configuration()'):
+            harness += item(email_source, declaration) + '\n'
+        harness += '}}\n'
         harness += 'fn main() { std::process::exit(if validate_environment().is_ok() { 0 } else { 1 }); }\n'
         source = Path(self.temp.name) / 'startup_gates.rs'
         executable = Path(self.temp.name) / 'startup_gates'
